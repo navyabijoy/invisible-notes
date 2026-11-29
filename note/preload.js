@@ -23,4 +23,8 @@ contextBridge.exposeInMainWorld("notes", {
   onToggleGhost: (cb) => ipcRenderer.on("note:toggleGhost", cb),
   onPointerPosition: (cb) =>
     ipcRenderer.on("note:pointerPosition", (_event, point) => cb(point)),
+  getSettings: () => ipcRenderer.invoke("note:getSettings"),
+  getCursorPosition: (id) => ipcRenderer.invoke("note:getCursorPosition", id),
+  onToolbarMode: (cb) =>
+    ipcRenderer.on("note:toolbarMode", (e, mode) => cb(mode)),
 });
