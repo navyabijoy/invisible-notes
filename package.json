@@ -1,6 +1,6 @@
 {
   "name": "invisible-notes",
-  "version": "1.2.2",
+  "version": "1.3.0-beta.1",
   "description": "Ghost Notes: translucent sticky notes that stay invisible to screen sharing and recording.",
   "main": "main.js",
   "scripts": {
@@ -8,20 +8,25 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "prepare": "husky",
-    "start": "electron .",
+    "start": "node scripts/start.js",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win"
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux",
+    "setup:linux": "node scripts/setup-linux.js",
+    "build:capture-plugin": "sh scripts/build-capture-plugin.sh",
+    "dist:ubuntu": "bash packaging/ubuntu/build-release.sh",
+    "release:metadata": "node scripts/release-metadata.js"
   },
   "author": "Navya Bijoy",
-  "license": "MIT",
-  "homepage": "https://github.com/navyabijoy/invisible-notes",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Nandith-0777/invisible-notes",
   "repository": {
     "type": "git",
-    "url": "https://github.com/navyabijoy/invisible-notes.git"
+    "url": "https://github.com/Nandith-0777/invisible-notes.git"
   },
   "bugs": {
-    "url": "https://github.com/navyabijoy/invisible-notes/issues"
+    "url": "https://github.com/Nandith-0777/invisible-notes/issues"
   },
   "keywords": [
     "sticky-notes",
@@ -33,7 +38,7 @@
     "overlay"
   ],
   "devDependencies": {
-    "electron": "^33.0.0",
+    "electron": "43.6.0",
     "electron-builder": "^25.0.0",
     "husky": "^9.1.7",
     "lint-staged": "^17.5.0",
@@ -60,7 +65,8 @@
       "note/**",
       "manager/**",
       "build/tray-icon.png",
-      "build/tray-icon@2x.png"
+      "build/tray-icon@2x.png",
+      "integrations/**"
     ],
     "mac": {
       "category": "public.app-category.productivity",
@@ -73,11 +79,13 @@
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist"
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "artifactName": "Ghost-Notes-${version}-${arch}.${ext}"
     },
     "win": {
       "target": "nsis",
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "artifactName": "Ghost-Notes-Setup-${version}.${ext}"
     },
     "nsis": {
       "oneClick": false,
@@ -90,6 +98,34 @@
       {
         "provider": "github"
       }
-    ]
-  }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "tar.gz"
+      ],
+      "category": "Office",
+      "icon": "build/icon.png",
+      "executableName": "com.invisiblenotes.app",
+      "desktop": {
+        "StartupWMClass": "com.invisiblenotes.app",
+        "Comment": "Local sticky notes with desktop-dependent capture protection"
+      },
+      "executableArgs": [
+        "--ozone-platform=x11",
+        "--class=com.invisiblenotes.app"
+      ],
+      "maintainer": "Nandith-0777 <184540937+Nandith-0777@users.noreply.github.com>"
+    }
+  },
+  "desktopName": "com.invisiblenotes.app.desktop",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "contributors": [
+    {
+      "name": "Nandith (Nandith-0777)",
+      "url": "https://github.com/Nandith-0777"
+    }
+  ]
 }

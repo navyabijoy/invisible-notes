@@ -41,6 +41,75 @@ let state = {
 };
 
 const noteEl = document.querySelector(".note");
+const barEl = document.querySelector(".bar");
+// Frameless XWayland windows need application-controlled dragging and resizing.
+let manualNoteInput = false;
+const resizeHandle = document.createElement("div");
+resizeHandle.className = "resize-handle";
+resizeHandle.title = "Drag to resize note";
+resizeHandle.style.cssText =
+  "position:absolute;right:0;bottom:0;width:14px;height:14px;cursor:nwse-resize;touch-action:none;-webkit-app-region:no-drag;z-index:10";
+window.notes.runtime().then((runtime) => {
+  if (runtime.platform !== "linux") return;
+  manualNoteInput = true;
+  barEl.style.webkitAppRegion = "no-drag";
+  barEl
+    .querySelector(".spacer")
+    ?.style.setProperty("-webkit-app-region", "no-drag");
+  noteEl.appendChild(resizeHandle);
+});
+let noteDragPointer = null;
+let noteDragPointerType = null;
+let noteDragMethod = "drag";
+function beginNoteDrag(event, resizing = false) {
+  if (!manualNoteInput) return;
+  if (
+    event.button !== 0 ||
+    changingCollapsed ||
+    (!resizing && !event.target.matches(".bar, .spacer"))
+  )
+    return;
+  event.preventDefault();
+  noteDragPointer = event.pointerId;
+  noteDragPointerType = event.pointerType;
+  noteDragMethod = resizing ? "resize" : "drag";
+  setIgnore(false);
+  noteEl.setPointerCapture(event.pointerId);
+  window.notes[noteDragMethod](id, "start", event.screenX, event.screenY);
+}
+barEl.addEventListener("pointerdown", (event) => beginNoteDrag(event));
+resizeHandle.addEventListener("pointerdown", (event) =>
+  beginNoteDrag(event, true),
+);
+// XWayland can report captured mouse motion with a different device type/ID.
+window.addEventListener("pointermove", (event) => {
+  if (
+    noteDragPointer === null ||
+    (noteDragPointerType !== "mouse" && noteDragPointer !== event.pointerId)
+  )
+    return;
+  if (noteDragPointerType === "mouse" && !(event.buttons & 1)) {
+    endNoteDrag(event);
+    return;
+  }
+  window.notes[noteDragMethod](id, "move", event.screenX, event.screenY);
+});
+function endNoteDrag(event) {
+  if (
+    noteDragPointer === null ||
+    (noteDragPointerType !== "mouse" && noteDragPointer !== event.pointerId)
+  )
+    return;
+  const capturedPointer = noteDragPointer;
+  noteDragPointer = null;
+  noteDragPointerType = null;
+  window.notes[noteDragMethod](id, "end", event.screenX, event.screenY);
+  if (noteEl.hasPointerCapture(capturedPointer))
+    noteEl.releasePointerCapture(capturedPointer);
+}
+window.addEventListener("pointerup", endNoteDrag);
+window.addEventListener("pointercancel", endNoteDrag);
+noteEl.addEventListener("lostpointercapture", endNoteDrag);
 
 let toolbarMode = "always";
 let toolbarTimer = null;
@@ -52,16 +121,31 @@ let checkingToolbar = false;
 // drag, or recolor. `forward:true` in the main process keeps mousemove events
 // flowing to us even while clicks are being ignored, which powers this.
 let ignoring = false;
+let recovering = false;
+function toolbarMenuOpen() {
+  return (
+    colorPopover.classList.contains("open") ||
+    formatPopover.classList.contains("open")
+  );
+}
 function setIgnore(v) {
-  if (v === ignoring) return;
+  const recover =
+    state.ghost && !state.collapsed && !changingCollapsed && !toolbarMenuOpen();
+  if (v === ignoring && recover === recovering) return;
   ignoring = v;
-  window.notes.setIgnoreMouse(id, v);
+  recovering = recover;
+  window.notes.setIgnoreMouse(id, v, recover);
 }
 
 function applyGhost() {
   noteEl.classList.toggle("ghost", state.ghost);
-  if (state.ghost && !state.collapsed && !changingCollapsed) {
-    setIgnore(true); // pass clicks through by default; the toolbar re-enables
+  if (
+    state.ghost &&
+    !state.collapsed &&
+    !changingCollapsed &&
+    !toolbarMenuOpen()
+  ) {
+    setIgnore(!noteEl.querySelector(".bar:hover, .resize-handle:hover"));
   } else {
     setIgnore(false); // fully interactive again
   }
@@ -78,10 +162,36 @@ function setGhost(on) {
 }
 
 window.addEventListener("mousemove", (e) => {
-  if (!state.ghost || state.collapsed || changingCollapsed) return;
+  if (
+    !state.ghost ||
+    state.collapsed ||
+    changingCollapsed ||
+    noteDragPointer !== null ||
+    toolbarMenuOpen()
+  )
+    return;
   // Re-enable interaction only while hovering the toolbar.
-  setIgnore(!e.target.closest(".bar"));
+  setIgnore(!e.target.closest(".bar, .resize-handle"));
 });
+
+window.notes.onPointerPosition(({ x, y }) => {
+  if (
+    !state.ghost ||
+    state.collapsed ||
+    changingCollapsed ||
+    noteDragPointer !== null ||
+    toolbarMenuOpen()
+  )
+    return;
+  setIgnore(!document.elementFromPoint(x, y)?.closest(".bar, .resize-handle"));
+});
+
+for (const popover of [colorPopover, formatPopover]) {
+  new MutationObserver(() => applyGhost()).observe(popover, {
+    attributes: true,
+    attributeFilter: ["class"],
+  });
+}
 
 // --- Toolbar visibility mode ---
 function applyToolbarMode(mode) {

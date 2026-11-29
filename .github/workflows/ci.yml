@@ -12,14 +12,14 @@ jobs:
     name: Node ${{ matrix.node-version }} / ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        node-version: [20, 22]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24]
       fail-fast: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -27,8 +27,16 @@ jobs:
       - run: npm ci
 
       - name: Check formatting
-        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 20
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
         run: npm run format:check
 
       - name: Run tests
         run: node --test --test-reporter=spec
+
+      - name: Test Ubuntu installer transactions
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
+        run: python3 packaging/ubuntu/test_capture_install.py
+
+      - name: Test shared release publishing
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
+        run: python3 test/release_publish_test.py

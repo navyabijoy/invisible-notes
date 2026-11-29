@@ -16,6 +16,7 @@ const fs = require("fs");
 const { NoteStore, ALL_NOTES_SCOPE } = require("./store");
 const { DEFAULT_NOTE_WIDTH, DEFAULT_NOTE_HEIGHT } = require("./note/noteSize");
 const platform = require("./platform");
+platform.configureApp(app);
 const {
   createNoteWindow,
   applyContentProtection,
@@ -23,13 +24,15 @@ const {
 const { clampToVisibleDisplay, displayIdForPoint } = require("./displayUtils");
 const {
   registerShortcuts,
-  registerFallbackShortcut,
-  unregisterFallbackShortcut,
+  registerGlobalShortcuts,
+  unregisterGlobalShortcuts,
   getShortcuts,
   applyOverrides,
 } = require("./manager/shortcuts");
 const { createNoteCollapseController } = require("./note/noteCollapse");
 const { createManagerModule } = require("./manager/manager");
+
+ipcMain.handle("app:runtime", () => platform.runtimeStatus());
 
 // User-facing save errors; stack traces stay in the console.
 let writeErrorShown = false;
@@ -38,15 +41,12 @@ let writeErrorShown = false;
 let store = null;
 let manager = null;
 let noteCollapse = null;
+let stopDesktopWatch = null;
 
 // OS-backed encryption for notes.json, or plaintext if the platform cannot encrypt.
 function createStoreCodec() {
-  if (safeStorage && safeStorage.isEncryptionAvailable()) {
-    return {
-      encrypt: (plain) => safeStorage.encryptString(plain),
-      decrypt: (cipher) => safeStorage.decryptString(cipher),
-    };
-  }
+  const codec = platform.createStorageCodec(safeStorage);
+  if (codec) return codec;
   console.warn(
     "OS-level storage encryption (safeStorage) is unavailable on this system; " +
       "notes will be stored in plaintext.",
@@ -177,14 +177,33 @@ function createManager() {
       importNotes: (records, mode) => importNotes(records, mode),
       setTheme: (mode) => setThemeMode(mode),
       setAccent: (id) => setAccentId(id),
+      onShortcutRecording: (active) => {
+        if (active) unregisterGlobalShortcuts(globalShortcut);
+        else registerAllGlobalShortcuts();
+      },
       setToolbarMode: (mode) => setToolbarMode(mode),
       onShortcutsUpdated: () => {
-        unregisterFallbackShortcut(globalShortcut);
-        registerFallbackShortcut(globalShortcut, () => createNoteNearCursor());
+        registerAllGlobalShortcuts();
         updateTrayMenu();
       },
     },
   });
+}
+
+function registerAllGlobalShortcuts() {
+  return registerGlobalShortcuts(globalShortcut, {
+    newNote: () => createNoteNearCursor(),
+    openManager: () => manager.openManagerWindow(),
+    toggleHideAll: () => toggleHideAll(),
+    toggleGhostAll: () => toggleGhostAll(),
+  });
+}
+
+function handleShortcutLaunch(argv) {
+  if (argv.includes("--new-note")) createNoteNearCursor();
+  else if (argv.includes("--toggle-notes")) toggleHideAll();
+  else if (argv.includes("--toggle-ghost")) toggleGhostAll();
+  else manager.openManagerWindow();
 }
 
 function openNoteWindow(record) {
@@ -483,10 +502,11 @@ ipcMain.on("note:update", (e, payload) => {
   if (typeof fontSize === "number") patch.fontSize = fontSize;
   if (typeof monospace === "boolean") patch.monospace = monospace;
   if (typeof ghost === "boolean") patch.ghost = ghost;
+  const previousGhost = store.get(id)?.ghost;
   const record = store.update(id, patch);
 
   // Ghost mode forces always-on-top so the toolbar stays reachable; pin is restored when it ends.
-  if (typeof ghost === "boolean" && record) {
+  if (typeof ghost === "boolean" && ghost !== previousGhost && record) {
     const win = noteWindows.get(id);
     if (win && !win.isDestroyed()) {
       platform.setPinned(win, ghost ? true : record.pinned !== false);
@@ -499,6 +519,8 @@ ipcMain.on("note:update", (e, payload) => {
 ipcMain.handle("note:setCollapsed", (e, payload) =>
   noteCollapse?.setCollapsed(e, payload),
 );
+ipcMain.on("note:resize", (e, payload) => noteCollapse?.resizeNote(e, payload));
+ipcMain.on("note:drag", (e, payload) => noteCollapse?.dragNote(e, payload));
 ipcMain.on("note:dragBubble", (e, payload) =>
   noteCollapse?.dragBubble(e, payload),
 );
@@ -507,15 +529,19 @@ ipcMain.on("note:setIgnoreMouse", (e, payload) => {
   if (
     !payload ||
     typeof payload.id !== "string" ||
-    typeof payload.ignore !== "boolean"
+    typeof payload.ignore !== "boolean" ||
+    typeof payload.recover !== "boolean"
   )
     return;
   const { id, ignore } = payload;
   const win = noteWindows.get(id);
   if (win && !win.isDestroyed() && win.webContents === e.sender)
-    win.setIgnoreMouseEvents(ignore && !store.get(id)?.collapsed, {
-      forward: true,
-    });
+    platform.setIgnoreMouseEvents(
+      win,
+      ignore && !store.get(id)?.collapsed,
+      screen,
+      payload.recover && !store.get(id)?.collapsed,
+    );
 });
 
 ipcMain.on("note:setPinned", (e, { id, pinned }) => {
@@ -524,6 +550,24 @@ ipcMain.on("note:setPinned", (e, { id, pinned }) => {
   if (win && !win.isDestroyed()) platform.setPinned(win, !!pinned);
   store.update(id, { pinned: !!pinned });
   manager.notifyChanged();
+});
+
+ipcMain.handle("note:setShareVisible", (event, payload) => {
+  if (
+    !payload ||
+    typeof payload.id !== "string" ||
+    typeof payload.shareVisible !== "boolean"
+  )
+    return null;
+  const win = noteWindows.get(payload.id);
+  if (!win || win.isDestroyed() || win.webContents !== event.sender)
+    return null;
+  const record = store.get(payload.id);
+  if (!record) return null;
+  applyContentProtection(win, payload.shareVisible);
+  store.update(payload.id, { shareVisible: payload.shareVisible });
+  manager.notifyChanged();
+  return { shareVisible: payload.shareVisible };
 });
 
 ipcMain.handle("note:getState", (e, id) => store.get(id));
@@ -704,7 +748,12 @@ function updateTrayMenu() {
       click: () => manager.openManagerWindow({ showShortcuts: true }),
     },
     { type: "separator" },
-    { label: "Notes are invisible to screen sharing ✓", enabled: false },
+    {
+      label: platform.isLinux
+        ? "Capture protection: check desktop status"
+        : "OS screen-capture protection requested",
+      enabled: false,
+    },
     ...(caveat ? [{ label: caveat, enabled: false }] : []),
     { type: "separator" },
     {
@@ -714,7 +763,7 @@ function updateTrayMenu() {
           type: "info",
           title: "About Ghost Notes",
           message: "Ghost Notes",
-          detail: `Version ${app.getVersion()}\nPrivate, local sticky notes invisible to screen sharing.`,
+          detail: `Version ${app.getVersion()}\nPrivate, local sticky notes.\n${platform.captureExclusionCaveat() || "OS screen-capture protection requested."}`,
         });
       },
     },
@@ -740,14 +789,24 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    if (tray) tray.popUpContextMenu();
+  app.on("second-instance", (event, argv) => {
+    app.whenReady().then(() => {
+      if (!store || !manager) return;
+      handleShortcutLaunch(argv);
+    });
   });
 
   app.whenReady().then(() => {
     platform.hideDockIconIfMac(app);
+    platform.installDesktopIntegration();
 
-    store = createStore();
+    try {
+      store = createStore();
+    } catch (error) {
+      dialog.showErrorBox("Could not unlock notes", error.message);
+      app.quit();
+      return;
+    }
     applyOverrides(store.getShortcutOverrides());
     manager = createManager();
     noteCollapse = createNoteCollapseController({
@@ -765,14 +824,42 @@ if (!gotLock) {
       if (manager) manager.notifyChanged();
     });
 
+    if (platform.isLinux && typeof globalShortcut.on === "function") {
+      globalShortcut.on("registration-resolved", (accelerator, bound) => {
+        const requested = getShortcuts().find(
+          (s) => s.scope === "global" && s.accelerator === accelerator,
+        );
+        if (!requested) return;
+        platform.setShortcutStatus(bound ? "registered" : "denied");
+        manager.notifyChanged();
+      });
+    }
     setupTray();
-    registerFallbackShortcut(globalShortcut, () => createNoteNearCursor());
+    registerAllGlobalShortcuts();
+    stopDesktopWatch = platform.watchDesktopChanges(() => {
+      platform.installDesktopIntegration();
+      for (const [id, win] of noteWindows) {
+        const record = store.get(id);
+        if (record && !win.isDestroyed())
+          platform.setPinned(win, record.ghost || record.pinned !== false);
+      }
+      registerAllGlobalShortcuts();
+      manager.notifyChanged();
+      updateTrayMenu();
+    });
 
     if (store.all().length === 0) {
       createNoteNearCursor();
     } else {
       applyActiveWorkspace();
+      if (process.argv.includes("--new-note")) createNoteNearCursor();
+      else if (!store.all().some(noteBelongsOnScreen))
+        manager.openManagerWindow();
     }
+
+    if (process.argv.includes("--manager")) manager.openManagerWindow();
+    else if (process.argv.includes("--toggle-notes")) toggleHideAll();
+    else if (process.argv.includes("--toggle-ghost")) toggleGhostAll();
 
     screen.on("display-added", reconcileOpenWindowsAfterSystemChange);
     screen.on("display-removed", reconcileOpenWindowsAfterSystemChange);
@@ -783,11 +870,12 @@ if (!gotLock) {
   });
 
   app.on("before-quit", () => {
-    store.flush();
+    store?.flush();
   });
 
   app.on("will-quit", () => {
-    unregisterFallbackShortcut(globalShortcut);
+    stopDesktopWatch?.();
+    unregisterGlobalShortcuts(globalShortcut);
   });
 
   app.on("window-all-closed", () => {});

@@ -1,3 +1,4 @@
+let linuxConfirmations = false;
 const ALL_SCOPE = "__all__";
 
 const COLOR_TINTS = {
@@ -490,6 +491,7 @@ function applyAppearance() {
 }
 
 function applySnapshot(snapshot) {
+  linuxConfirmations = snapshot.runtime?.platform === "linux";
   notes = snapshot.notes || [];
   workspaces = snapshot.workspaces || [];
   activeWorkspace = snapshot.activeWorkspace || null;
@@ -668,7 +670,7 @@ function openMoreMenu() {
       onClick: () => {
         closeMenus();
         if (listScope && listScope !== ALL_SCOPE) {
-          window.manager.deleteWorkspace(listScope);
+          requestWorkspaceDeletion(listScope);
         }
       },
     }),
@@ -801,7 +803,7 @@ function fillNoteMenu(note) {
       danger: true,
       onClick: () => {
         closeMenus();
-        window.manager.delete(note.id);
+        requestNoteDeletion(note);
       },
     }),
   );
@@ -858,6 +860,7 @@ function cancelRecording() {
   }
   if (recordingShortcutId === null) return;
   recordingShortcutId = null;
+  window.manager.recordShortcut(false);
   refreshShortcutsUi();
 }
 
@@ -876,69 +879,52 @@ function electronKeyFromEvent(e) {
   return key;
 }
 
-function startRecording(shortcut) {
+async function startRecording(shortcut) {
   if (recordingShortcutId === shortcut.id) {
     cancelRecording();
     return;
   }
-  if (recordingCleanup) {
-    recordingCleanup();
-    recordingCleanup = null;
-  }
-
+  cancelRecording();
   recordingShortcutId = shortcut.id;
   refreshShortcutsUi();
-
-  const onKeyDown = async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (e.key === "Escape") {
+  const ready = await window.manager.recordShortcut(true);
+  if (!ready || recordingShortcutId !== shortcut.id) {
+    if (ready) window.manager.recordShortcut(false);
+    return;
+  }
+  const onKeyDown = async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (
+      event.key === "Escape" &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !event.metaKey
+    ) {
       cancelRecording();
       return;
     }
-
-    const key = electronKeyFromEvent(e);
-    if (!key) return;
-
-    const parts = [];
-    if (e.ctrlKey || e.metaKey) {
-      parts.push("CommandOrControl");
-    }
-    if (shortcut.scope === "global") {
-      if (e.altKey) parts.push("Alt");
-      if (e.shiftKey) parts.push("Shift");
-      if (!parts.includes("CommandOrControl") && !parts.includes("Alt")) {
-        parts.unshift("CommandOrControl");
-      }
-    } else {
-      if (!parts.includes("CommandOrControl")) parts.push("CommandOrControl");
-      if (!parts.includes("Shift")) parts.push("Shift");
-    }
-
-    parts.push(key);
-    const newAccelerator = parts.join("+");
-
+    const combo = ShortcutKeys.fromEvent(event);
+    if (!combo) return;
     document.removeEventListener("keydown", onKeyDown, { capture: true });
     recordingCleanup = null;
-
     const updated = await window.manager.setShortcut(
       shortcut.id,
-      newAccelerator,
+      combo.accelerator,
     );
-
     recordingShortcutId = null;
-    if (Array.isArray(updated)) {
-      shortcuts = updated;
-    }
+    window.manager.recordShortcut(false);
+    if (Array.isArray(updated)) shortcuts = updated;
+    else flashStatus(updated?.error || "Couldn’t save that shortcut.");
     refreshShortcutsUi();
   };
-
   document.addEventListener("keydown", onKeyDown, { capture: true });
-  recordingCleanup = () => {
+  recordingCleanup = () =>
     document.removeEventListener("keydown", onKeyDown, { capture: true });
-  };
 }
+window.manager.onRecordingCancelled(() => cancelRecording());
 
 function shortcutRow(shortcut) {
   const row = document.createElement("div");
@@ -1319,3 +1305,73 @@ async function openShortcutsFromTray() {
 }
 
 window.manager.onShowShortcuts(openShortcutsFromTray);
+
+let confirmationOpen = false;
+async function confirmInManager(title, description) {
+  if (confirmationOpen) return false;
+  confirmationOpen = true;
+  cancelRecording();
+  const dialog = document.createElement("dialog");
+  dialog.id = "linuxDeleteConfirmation";
+  dialog.className = "modal";
+  dialog.style.cssText =
+    "margin:auto;width:calc(100% - 48px);border:1px solid var(--border);color:var(--ink)";
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  const message = document.createElement("p");
+  message.textContent = description;
+  message.style.cssText = "font-size:13px;line-height:1.5";
+  const actions = document.createElement("div");
+  actions.className = "modal-actions";
+  for (const [label, value, quiet] of [
+    ["Cancel", "cancel", true],
+    ["Delete", "delete", false],
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = quiet ? "btn btn-quiet" : "btn";
+    button.textContent = label;
+    button.addEventListener("click", () => dialog.close(value));
+    if (quiet) button.autofocus = true;
+    actions.appendChild(button);
+  }
+  dialog.append(heading, message, actions);
+  dialog.addEventListener("keydown", (event) => event.stopPropagation());
+  document.body.appendChild(dialog);
+  dialog.returnValue = "cancel";
+  try {
+    return await new Promise((resolve) => {
+      dialog.addEventListener(
+        "close",
+        () => resolve(dialog.returnValue === "delete"),
+        { once: true },
+      );
+      dialog.showModal();
+    });
+  } finally {
+    confirmationOpen = false;
+    dialog.remove();
+  }
+}
+async function requestNoteDeletion(note) {
+  if (!linuxConfirmations) return window.manager.delete(note.id);
+  if (
+    await confirmInManager(
+      "Delete note?",
+      "This note will be permanently deleted. This cannot be undone.",
+    )
+  )
+    window.manager.confirmDelete(note.id);
+}
+async function requestWorkspaceDeletion(id) {
+  if (!linuxConfirmations) return window.manager.deleteWorkspace(id);
+  const preview = await window.manager.workspaceDeletion(id);
+  if (!preview) return;
+  if (
+    await confirmInManager(
+      `Delete “${preview.name}”?`,
+      `Notes in this workspace will move to “${preview.destination}”. Your notes will be kept.`,
+    )
+  )
+    window.manager.confirmDeleteWorkspace(id);
+}
